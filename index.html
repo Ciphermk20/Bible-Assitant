@@ -1,0 +1,303 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Live Bible Assistant</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;700;900&display=swap');
+        
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #050505; /* Pitch black for projectors */
+            color: #ffffff;
+            overflow: hidden;
+        }
+
+        /* Smooth fading transitions for the text */
+        #display-area {
+            transition: opacity 0.5s ease-in-out;
+            opacity: 0; 
+        }
+        
+        #display-area.visible {
+            opacity: 1;
+        }
+
+        .listening-dot {
+            height: 12px;
+            width: 12px;
+            background-color: #ef4444;
+            border-radius: 50%;
+            display: inline-block;
+            animation: pulse 1.5s infinite;
+        }
+
+        @keyframes pulse {
+            0% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.7); }
+            70% { transform: scale(1); box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
+            100% { transform: scale(0.95); box-shadow: 0 0 0 0 rgba(239, 68, 68, 0); }
+        }
+    </style>
+</head>
+<body class="h-screen w-screen flex flex-col items-center justify-center relative p-12">
+
+    <!-- Status Bar (Top Left) -->
+    <div class="absolute top-6 left-6 flex items-center gap-4 text-gray-500 text-sm">
+        <div id="status-indicator" class="flex items-center gap-2">
+            <span class="w-3 h-3 bg-gray-600 rounded-full inline-block" id="status-dot"></span>
+            <span id="status-text">System Loading...</span>
+        </div>
+        <div id="live-transcript" class="italic max-w-md truncate hidden"></div>
+    </div>
+
+    <!-- Main Display Area -->
+    <div id="display-area" class="w-full max-w-6xl text-center flex flex-col items-center justify-center space-y-8">
+        <h1 id="verse-reference" class="text-4xl md:text-5xl font-bold text-yellow-400 tracking-wide uppercase"></h1>
+        <p id="verse-text" class="text-5xl md:text-7xl font-medium leading-tight text-white shadow-sm"></p>
+    </div>
+
+    <!-- Control Button (Bottom Right) -->
+    <button id="toggle-listen-btn" class="absolute bottom-6 right-6 px-6 py-3 bg-gray-800 hover:bg-gray-700 text-white rounded-full font-semibold transition-colors focus:outline-none flex items-center gap-2">
+        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" viewBox="0 0 20 20" fill="currentColor">
+          <path fill-rule="evenodd" d="M7 4a3 3 0 016 0v4a3 3 0 11-6 0V4zm4 10.93A7.001 7.001 0 0017 8a1 1 0 10-2 0A5 5 0 015 8a1 1 0 00-2 0 7.001 7.001 0 006 6.93V17H6a1 1 0 100 2h8a1 1 0 100-2h-3v-2.07z" clip-rule="evenodd" />
+        </svg>
+        <span id="btn-text">Start Listening</span>
+    </button>
+
+    <!-- Error Modal -->
+    <div id="error-modal" class="hidden absolute inset-0 bg-black bg-opacity-80 flex items-center justify-center z-50">
+        <div class="bg-gray-900 p-8 rounded-xl border border-red-500 max-w-lg text-center">
+            <h2 class="text-2xl font-bold text-red-500 mb-4">Error</h2>
+            <p id="error-message" class="text-gray-300"></p>
+            <button onclick="document.getElementById('error-modal').classList.add('hidden')" class="mt-6 px-6 py-2 bg-red-600 hover:bg-red-700 rounded text-white font-bold">Dismiss</button>
+        </div>
+    </div>
+
+    <script>
+        // --- 1. CONFIGURATION & STATE ---
+        const LOCAL_XML_URL = "./assets/EnglishNIVBible.xml";
+        const FALLBACK_XML_URL = "https://raw.githubusercontent.com/Beblia/Holy-Bible-XML-Format/master/EnglishNIVBible.xml";
+        
+        let bibleDatabase = null;
+        let currentDisplayedVerse = "";
+        let isListening = false;
+        let recognition = null;
+
+        // --- 2. DICTIONARIES FOR PARSING ---
+        const BIBLE_BOOKS = {
+            "john": "John", "first john": "1 John", "1 john": "1 John",
+            "second john": "2 John", "2 john": "2 John", "third john": "3 John", "3 john": "3 John",
+            "genesis": "Genesis", "exodus": "Exodus", "leviticus": "Leviticus", 
+            "psalms": "Psalms", "psalm": "Psalms", "proverbs": "Proverbs",
+            "matthew": "Matthew", "mark": "Mark", "luke": "Luke", 
+            "romans": "Romans", "revelation": "Revelation", "revelations": "Revelation"
+            // Note: Add all 66 books here for production!
+        };
+
+        const NUMBER_WORDS = {
+            "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, 
+            "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, 
+            "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15, 
+            "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19, "twenty": 20
+        };
+
+        // --- 3. UI HELPER FUNCTIONS ---
+        const ui = {
+            setStatus: (msg, type) => {
+                const dot = document.getElementById('status-dot');
+                const text = document.getElementById('status-text');
+                text.innerText = msg;
+                dot.className = type === 'loading' ? 'w-3 h-3 bg-yellow-500 rounded-full inline-block animate-pulse' :
+                                type === 'ready' ? 'w-3 h-3 bg-green-500 rounded-full inline-block' :
+                                type === 'listening' ? 'listening-dot' :
+                                'w-3 h-3 bg-red-500 rounded-full inline-block';
+            },
+            showError: (msg) => {
+                document.getElementById('error-message').innerText = msg;
+                document.getElementById('error-modal').classList.remove('hidden');
+            },
+            displayVerse: (reference, text) => {
+                const displayArea = document.getElementById('display-area');
+                const refEl = document.getElementById('verse-reference');
+                const textEl = document.getElementById('verse-text');
+
+                // Fade out, change text, fade in
+                displayArea.classList.remove('visible');
+                
+                setTimeout(() => {
+                    refEl.innerText = reference;
+                    textEl.innerText = text;
+                    displayArea.classList.add('visible');
+                }, 500); // Wait for fade out
+            },
+            updateTranscript: (text) => {
+                const trans = document.getElementById('live-transcript');
+                trans.innerText = `Heard: "${text}"`;
+                trans.classList.remove('hidden');
+            }
+        };
+
+        // --- 4. DATA LOADING ---
+        async function loadBibleData() {
+            ui.setStatus("Loading Bible Data...", "loading");
+            try {
+                // Try to fetch local file first
+                let response = await fetch(LOCAL_XML_URL).catch(() => null);
+                
+                // Fallback to GitHub if local file fails (useful for testing)
+                if (!response || !response.ok) {
+                    console.warn("Local XML not found, falling back to GitHub download...");
+                    response = await fetch(FALLBACK_XML_URL);
+                }
+
+                if (!response.ok) throw new Error("Failed to load XML");
+
+                const xmlText = await response.text();
+                const parser = new DOMParser();
+                bibleDatabase = parser.parseFromString(xmlText, "application/xml");
+                
+                ui.setStatus("System Ready. Click Start Listening.", "ready");
+                
+            } catch (error) {
+                console.error("Database Error:", error);
+                ui.showError("Could not load the Bible Database. Ensure your XML file is in the 'assets' folder.");
+                ui.setStatus("Database Error", "error");
+            }
+        }
+
+        // --- 5. PARSING LOGIC ---
+        function parseVerseFromSpeech(transcript) {
+            let text = transcript.toLowerCase();
+
+            // Convert spoken words to numbers
+            for (let word in NUMBER_WORDS) {
+                text = text.replace(new RegExp(`\\b${word}\\b`, 'g'), NUMBER_WORDS[word]);
+            }
+
+            // Strip filler words
+            const fillerWords = /(chapter|verse|turn to|open your bibles to|book of|let's look at|read)/g;
+            text = text.replace(fillerWords, "").trim();
+
+            // Hunt for Pattern: [Book] [Chapter] [Verse]
+            for (let spokenBook in BIBLE_BOOKS) {
+                let regex = new RegExp(`\\b${spokenBook}\\b\\s+(\\d+)[\\s:]+(\\d+)`, 'i');
+                let match = text.match(regex);
+
+                if (match) {
+                    return {
+                        book: BIBLE_BOOKS[spokenBook],
+                        chapter: match[1],
+                        verse: match[2]
+                    };
+                }
+            }
+            return null;
+        }
+
+        function getVerseText(bookName, chapterNum, verseNum) {
+            if (!bibleDatabase) return null;
+            
+            const book = bibleDatabase.querySelector(`BIBLEBOOK[bname="${bookName}"]`);
+            if (!book) return `(Book of ${bookName} not found)`;
+            
+            const chapter = book.querySelector(`CHAPTER[cnumber="${chapterNum}"]`);
+            if (!chapter) return `(Chapter ${chapterNum} not found)`;
+            
+            const verse = chapter.querySelector(`VERS[vnumber="${verseNum}"]`);
+            if (!verse) return `(Verse ${verseNum} not found)`;
+            
+            return verse.textContent;
+        }
+
+        // --- 6. SPEECH RECOGNITION SETUP ---
+        function initSpeechRecognition() {
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            
+            if (!SpeechRecognition) {
+                ui.showError("Web Speech API is not supported in this environment.");
+                return;
+            }
+
+            recognition = new SpeechRecognition();
+            recognition.continuous = true;
+            recognition.interimResults = true;
+            recognition.lang = 'en-US';
+
+            recognition.onresult = (event) => {
+                let finalTranscript = '';
+                for (let i = event.resultIndex; i < event.results.length; i++) {
+                    if (event.results[i].isFinal) {
+                        finalTranscript += event.results[i][0].transcript + ' ';
+                    }
+                }
+
+                if (finalTranscript.trim().length > 0) {
+                    ui.updateTranscript(finalTranscript);
+                    
+                    const detectedVerse = parseVerseFromSpeech(finalTranscript);
+                    
+                    if (detectedVerse) {
+                        const verseSignature = `${detectedVerse.book} ${detectedVerse.chapter}:${detectedVerse.verse}`;
+                        
+                        if (verseSignature !== currentDisplayedVerse) {
+                            const scriptureText = getVerseText(detectedVerse.book, detectedVerse.chapter, detectedVerse.verse);
+                            if (scriptureText) {
+                                ui.displayVerse(verseSignature, scriptureText);
+                                currentDisplayedVerse = verseSignature;
+                            }
+                        }
+                    }
+                }
+            };
+
+            recognition.onerror = (event) => {
+                console.error("Speech Error:", event.error);
+                if (event.error === 'not-allowed') {
+                    ui.showError("Microphone access denied. Please check your Windows privacy settings.");
+                    toggleListening(false);
+                }
+            };
+
+            recognition.onend = () => {
+                // Auto-restart if we are supposed to be listening
+                if (isListening) {
+                    try { recognition.start(); } catch(e) {}
+                }
+            };
+        }
+
+        // --- 7. BUTTON CONTROLS ---
+        const toggleBtn = document.getElementById('toggle-listen-btn');
+        const btnText = document.getElementById('btn-text');
+
+        function toggleListening(forceState = null) {
+            isListening = forceState !== null ? forceState : !isListening;
+            
+            if (isListening) {
+                if(!recognition) initSpeechRecognition();
+                try { recognition.start(); } catch(e) {}
+                ui.setStatus("Live Tracking Active", "listening");
+                btnText.innerText = "Stop Listening";
+                toggleBtn.classList.replace('bg-gray-800', 'bg-red-600');
+                toggleBtn.classList.replace('hover:bg-gray-700', 'hover:bg-red-700');
+            } else {
+                if(recognition) recognition.stop();
+                ui.setStatus("Microphone Paused", "ready");
+                btnText.innerText = "Start Listening";
+                toggleBtn.classList.replace('bg-red-600', 'bg-gray-800');
+                toggleBtn.classList.replace('hover:bg-red-700', 'hover:bg-gray-700');
+                document.getElementById('live-transcript').classList.add('hidden');
+            }
+        }
+
+        toggleBtn.addEventListener('click', () => toggleListening());
+
+        // --- 8. STARTUP ---
+        window.onload = () => {
+            loadBibleData();
+        };
+    </script>
+</body>
+</html>
